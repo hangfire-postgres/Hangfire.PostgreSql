@@ -45,7 +45,6 @@ namespace Hangfire.PostgreSql
 
       // starts with version 3 to keep in check with Hangfire SqlServer, but I couldn't keep up with that idea after all;
       int version = 3;
-      int previousVersion = 1;
       do
       {
         try
@@ -68,12 +67,19 @@ namespace Hangfire.PostgreSql
 
           if (!VersionAlreadyApplied(connection, schemaName, version))
           {
-            string commandText = $@"{script}; UPDATE ""{schemaName}"".""schema"" SET ""version"" = @Version WHERE ""version"" = @PreviousVersion";
+            // A migration script only runs when no version greater than or equal to the one it installs has been
+            // recorded yet - both VersionAlreadyApplied above and the "version-already-applied" guard inside the
+            // script itself make sure of that. Recording the new version therefore always moves the schema forward
+            // and can be done unconditionally. Updating only the row holding the previously expected version instead
+            // recorded nothing whenever the stored version got out of sync with the objects that are actually
+            // present, leaving every subsequent startup to run the very same migration again.
+            string commandText = $@"{script};
+DELETE FROM ""{schemaName}"".""schema"" WHERE ""version"" < @Version;
+INSERT INTO ""{schemaName}"".""schema""(""version"") VALUES (@Version) ON CONFLICT DO NOTHING;";
             using NpgsqlTransaction transaction = connection.BeginTransaction(IsolationLevel.Serializable);
             using NpgsqlCommand command = new(commandText, connection, transaction);
             command.CommandTimeout = 120;
             command.Parameters.Add(new NpgsqlParameter("Version", version));
-            command.Parameters.Add(new NpgsqlParameter("PreviousVersion", previousVersion));
             try
             {
               command.ExecuteNonQuery();
@@ -98,7 +104,6 @@ namespace Hangfire.PostgreSql
           throw;
         }
 
-        previousVersion = version;
         version++;
       } while (true);
 

@@ -35,7 +35,8 @@ $$
 $$;
 
 INSERT INTO "schema"("version")
-VALUES ('1');
+VALUES ('1')
+ON CONFLICT DO NOTHING;
 
 --
 -- Table structure for table `Counter`

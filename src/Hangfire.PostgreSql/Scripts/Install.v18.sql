@@ -9,7 +9,7 @@ $$
     END
 $$;
 
-CREATE TABLE aggregatedcounter (
+CREATE TABLE IF NOT EXISTS aggregatedcounter (
     "id" bigserial PRIMARY KEY NOT NULL,
     "key" text NOT NULL UNIQUE,
     "value" int8 NOT NULL,
