@@ -13,6 +13,6 @@ $$
 $$;
 
 ALTER TABLE "lock"
-    ADD COLUMN acquired timestamp without time zone;
+    ADD COLUMN IF NOT EXISTS acquired timestamp without time zone;
 
 RESET search_path;
