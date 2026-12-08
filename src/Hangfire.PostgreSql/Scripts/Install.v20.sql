@@ -7,9 +7,11 @@ BEGIN
 END IF;
 END $$;
 
--- Update existing jobs, if any have empty values first
-UPDATE "job" SET "invocationdata" = '{}' WHERE "invocationdata" = '';
-UPDATE "job" SET "arguments" = '[]' WHERE "arguments" = '';
+-- Update existing jobs, if any have empty values first.
+-- The casts to text keep these statements valid when the columns have already been converted to
+-- jsonb, in which case they cannot match anything.
+UPDATE "job" SET "invocationdata" = '{}' WHERE "invocationdata"::text = '';
+UPDATE "job" SET "arguments" = '[]' WHERE "arguments"::text = '';
 
 -- Change the type
 
