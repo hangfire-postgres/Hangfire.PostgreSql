@@ -154,7 +154,6 @@ namespace Hangfire.PostgreSql
       });
     }
 
-    [DapperAot(false)]
     public override JobData GetJobData(string id)
     {
       if (id == null)
@@ -162,20 +161,31 @@ namespace Hangfire.PostgreSql
         throw new ArgumentNullException(nameof(id));
       }
 
-      string sql = $@"
-        SELECT ""invocationdata"" ""invocationData"", ""statename"" ""stateName"", ""arguments"", ""createdat"" ""createdAt"" 
-        FROM ""{_options.SchemaName}"".""job"" 
-        WHERE ""id"" = @Id;
-
-        SELECT ""name"" ""Name"", ""value"" ""Value"" 
-        FROM ""{_options.SchemaName}"".""jobparameter"" 
-        WHERE ""jobid"" = @Id;
-      ";
-
       (SqlJob jobData, Dictionary<string, string> parameters) = _storage.UseConnection(_dedicatedConnection, connection => {
-        using SqlMapper.GridReader multi = connection.QueryMultiple(sql, new { Id = Convert.ToInt64(id, CultureInfo.InvariantCulture) });
+        long jobId = Convert.ToInt64(id, CultureInfo.InvariantCulture);
+        using NpgsqlBatch batch = new((NpgsqlConnection)connection);
+        NpgsqlBatchCommand jobCommand = new($@"
+          SELECT ""invocationdata"", ""statename"", ""arguments"", ""createdat""
+          FROM ""{_options.SchemaName}"".""job""
+          WHERE ""id"" = $1");
+        jobCommand.Parameters.Add(new NpgsqlParameter { Value = jobId });
+        batch.BatchCommands.Add(jobCommand);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT ""name"", ""value""
+          FROM ""{_options.SchemaName}"".""jobparameter""
+          WHERE ""jobid"" = $1") {
+          Parameters = { new NpgsqlParameter { Value = jobId } },
+        });
 
-        SqlJob job = multi.ReadSingleOrDefault<SqlJob>();
+        using NpgsqlDataReader reader = batch.ExecuteReader();
+        SqlJob job = reader.Read()
+          ? new SqlJob {
+            InvocationData = reader.GetString(0),
+            StateName = reader.IsDBNull(1) ? null : reader.GetString(1),
+            Arguments = reader.GetString(2),
+            CreatedAt = reader.GetDateTime(3),
+          }
+          : null;
         if (job == null)
         {
           return (null, null);
@@ -184,9 +194,10 @@ namespace Hangfire.PostgreSql
         // The jobparameter table has no unique constraint on (jobid, name), so duplicates are possible.
         // Populate via indexer instead of ToDictionary to avoid throwing on duplicate names.
         Dictionary<string, string> jobParameters = new();
-        foreach (JobParameter parameter in multi.Read<JobParameter>())
+        reader.NextResult();
+        while (reader.Read())
         {
-          jobParameters[parameter.Name] = parameter.Value;
+          jobParameters[reader.GetString(0)] = reader.IsDBNull(1) ? null : reader.GetString(1);
         }
 
         return (job, jobParameters);
