@@ -154,6 +154,7 @@ namespace Hangfire.PostgreSql
       });
     }
 
+    [DapperAot(false)]
     public override JobData GetJobData(string id)
     {
       if (id == null)
@@ -165,11 +166,31 @@ namespace Hangfire.PostgreSql
         SELECT ""invocationdata"" ""invocationData"", ""statename"" ""stateName"", ""arguments"", ""createdat"" ""createdAt"" 
         FROM ""{_options.SchemaName}"".""job"" 
         WHERE ""id"" = @Id;
+
+        SELECT ""name"" ""Name"", ""value"" ""Value"" 
+        FROM ""{_options.SchemaName}"".""jobparameter"" 
+        WHERE ""jobid"" = @Id;
       ";
 
-      SqlJob jobData = _storage.UseConnection(_dedicatedConnection,
-        connection => connection
-          .QuerySingleOrDefault<SqlJob>(sql, new { Id = Convert.ToInt64(id, CultureInfo.InvariantCulture) }));
+      (SqlJob jobData, Dictionary<string, string> parameters) = _storage.UseConnection(_dedicatedConnection, connection => {
+        using SqlMapper.GridReader multi = connection.QueryMultiple(sql, new { Id = Convert.ToInt64(id, CultureInfo.InvariantCulture) });
+
+        SqlJob job = multi.ReadSingleOrDefault<SqlJob>();
+        if (job == null)
+        {
+          return (null, null);
+        }
+
+        // The jobparameter table has no unique constraint on (jobid, name), so duplicates are possible.
+        // Populate via indexer instead of ToDictionary to avoid throwing on duplicate names.
+        Dictionary<string, string> jobParameters = new();
+        foreach (JobParameter parameter in multi.Read<JobParameter>())
+        {
+          jobParameters[parameter.Name] = parameter.Value;
+        }
+
+        return (job, jobParameters);
+      });
 
       if (jobData == null)
       {
@@ -197,6 +218,8 @@ namespace Hangfire.PostgreSql
         State = jobData.StateName,
         CreatedAt = jobData.CreatedAt,
         LoadException = loadException,
+        InvocationData = invocationData,
+        ParametersSnapshot = parameters,
       };
     }
 
