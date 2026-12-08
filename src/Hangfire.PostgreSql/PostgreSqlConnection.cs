@@ -154,6 +154,7 @@ namespace Hangfire.PostgreSql
       });
     }
 
+    [DapperAot(false)]
     public override JobData GetJobData(string id)
     {
       if (id == null)
@@ -161,59 +162,65 @@ namespace Hangfire.PostgreSql
         throw new ArgumentNullException(nameof(id));
       }
 
-      return _storage.UseConnection(_dedicatedConnection, connection =>
-      {
-          string sql =
-              $"""
-               SELECT "invocationdata" "invocationData", "statename" "stateName", "arguments", "createdat" "createdAt" 
-               FROM "{_options.SchemaName}"."job" 
-               WHERE "id" = @Id;
+      string sql = $@"
+        SELECT ""invocationdata"" ""invocationData"", ""statename"" ""stateName"", ""arguments"", ""createdat"" ""createdAt"" 
+        FROM ""{_options.SchemaName}"".""job"" 
+        WHERE ""id"" = @Id;
 
-               SELECT "name", "value"
-               FROM "{_options.SchemaName}"."jobparameter" 
-               WHERE "jobid" = @Id;
-               """;
+        SELECT ""name"" ""Name"", ""value"" ""Value"" 
+        FROM ""{_options.SchemaName}"".""jobparameter"" 
+        WHERE ""jobid"" = @Id;
+      ";
 
-          using var reader = connection.QueryMultiple(sql, new
-          {
-              Id = Convert.ToInt64(id, CultureInfo.InvariantCulture)
-          });
+      (SqlJob jobData, Dictionary<string, string> parameters) = _storage.UseConnection(_dedicatedConnection, connection => {
+        using SqlMapper.GridReader multi = connection.QueryMultiple(sql, new { Id = Convert.ToInt64(id, CultureInfo.InvariantCulture) });
 
-          SqlJob jobData = reader.ReadSingleOrDefault<SqlJob>();
-          if (jobData == null)
-          {
-              return null;
-          }
+        SqlJob job = multi.ReadSingleOrDefault<SqlJob>();
+        if (job == null)
+        {
+          return (null, null);
+        }
 
-          Dictionary<string, string> parameters = reader.Read<JobParameter>()
-              .ToDictionary(p => p.Name, p => p.Value);
+        // The jobparameter table has no unique constraint on (jobid, name), so duplicates are possible.
+        // Populate via indexer instead of ToDictionary to avoid throwing on duplicate names.
+        Dictionary<string, string> jobParameters = new();
+        foreach (JobParameter parameter in multi.Read<JobParameter>())
+        {
+          jobParameters[parameter.Name] = parameter.Value;
+        }
 
-          // TODO: conversion exception could be thrown.
-          InvocationData invocationData = SerializationHelper.Deserialize<InvocationData>(jobData.InvocationData);
-          invocationData.Arguments = jobData.Arguments;
-
-          Job job = null;
-          JobLoadException loadException = null;
-
-          try
-          {
-              job = invocationData.DeserializeJob();
-          }
-          catch (JobLoadException ex)
-          {
-              loadException = ex;
-          }
-
-          return new JobData
-          {
-              Job = job,
-              State = jobData.StateName,
-              CreatedAt = jobData.CreatedAt,
-              LoadException = loadException,
-              InvocationData = invocationData,
-              ParametersSnapshot = parameters
-          };
+        return (job, jobParameters);
       });
+
+      if (jobData == null)
+      {
+        return null;
+      }
+
+      // TODO: conversion exception could be thrown.
+      InvocationData invocationData = SerializationHelper.Deserialize<InvocationData>(jobData.InvocationData);
+      invocationData.Arguments = jobData.Arguments;
+
+      Job job = null;
+      JobLoadException loadException = null;
+
+      try
+      {
+        job = invocationData.DeserializeJob();
+      }
+      catch (JobLoadException ex)
+      {
+        loadException = ex;
+      }
+
+      return new JobData {
+        Job = job,
+        State = jobData.StateName,
+        CreatedAt = jobData.CreatedAt,
+        LoadException = loadException,
+        InvocationData = invocationData,
+        ParametersSnapshot = parameters,
+      };
     }
 
     public override StateData GetStateData(string jobId)

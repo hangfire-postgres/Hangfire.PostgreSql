@@ -259,6 +259,42 @@ namespace Hangfire.PostgreSql.Tests
 
     [Fact]
     [CleanDatabase]
+    public void GetJobData_DoesNotThrow_WhenJobHasDuplicateParameterNames()
+    {
+      string arrangeSql = $@"
+        INSERT INTO ""{GetSchemaName()}"".""job"" (""invocationdata"", ""arguments"", ""statename"", ""createdat"")
+        VALUES (@InvocationData::jsonb, @Arguments::jsonb, @StateName, NOW()) RETURNING ""id""
+      ";
+
+      string parameterSql = $@"
+        INSERT INTO ""{GetSchemaName()}"".""jobparameter"" (""jobid"", ""name"", ""value"")
+        VALUES (@JobId, @Name, @Value)
+      ";
+
+      UseConnections((connection, jobStorageConnection) => {
+        Job job = Job.FromExpression(() => SampleMethod("wrong"));
+
+        long jobId = connection.QuerySingle<long>(arrangeSql,
+          new {
+            InvocationData = JsonParameter.GetParameterValue(SerializationHelper.Serialize(InvocationData.SerializeJob(job))),
+            StateName = "Succeeded",
+            Arguments = JsonParameter.GetParameterValue("[\"\\\"Arguments\\\"\"]", JsonParameter.ValueType.Array),
+          });
+
+        connection.Execute(parameterSql, new { JobId = jobId, Name = "Key1", Value = "Value1" });
+        connection.Execute(parameterSql, new { JobId = jobId, Name = "Key1", Value = "Value1" });
+
+        JobData result = jobStorageConnection.GetJobData(jobId.ToString(CultureInfo.InvariantCulture));
+
+        Assert.NotNull(result);
+        Assert.NotNull(result.ParametersSnapshot);
+        Assert.Single(result.ParametersSnapshot);
+        Assert.Equal("Value1", result.ParametersSnapshot["Key1"]);
+      });
+    }
+
+    [Fact]
+    [CleanDatabase]
     public void GetJobData_ReturnsEmptyParametersSnapshot_WhenJobHasNoParameters()
     {
       string arrangeSql = $@"
