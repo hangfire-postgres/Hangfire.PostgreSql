@@ -87,6 +87,88 @@ namespace Hangfire.PostgreSql.Tests
       });
     }
 
+    [Fact]
+    [CleanDatabase]
+    public void JobDetails_ReturnsDetails_WithDuplicateParametersAndNullableFields()
+    {
+      string schemaName = ConnectionUtils.GetSchemaName();
+      string createJobSql = $@"
+        INSERT INTO ""{schemaName}"".""job"" (""invocationdata"", ""arguments"", ""createdat"")
+        VALUES (@InvocationData::jsonb, @Arguments::jsonb, NOW()) RETURNING ""id""";
+      string createParameterSql = $@"
+        INSERT INTO ""{schemaName}"".""jobparameter"" (""jobid"", ""name"", ""value"")
+        VALUES (@JobId, @Name, @Value)";
+      string createStateSql = $@"
+        INSERT INTO ""{schemaName}"".""state"" (""jobid"", ""name"", ""createdat"")
+        VALUES (@JobId, @Name, NOW())";
+
+      UseConnection(connection => {
+        Job job = Job.FromExpression(() => SampleMethod("test"));
+        InvocationData invocationData = InvocationData.SerializeJob(job);
+        long jobId = connection.QuerySingle<long>(createJobSql, new {
+          InvocationData = JsonParameter.GetParameterValue(SerializationHelper.Serialize(invocationData)),
+          Arguments = JsonParameter.GetParameterValue(invocationData.Arguments, JsonParameter.ValueType.Array),
+        });
+
+        connection.Execute(createParameterSql, new { JobId = jobId, Name = "Duplicate", Value = "Value" });
+        connection.Execute(createParameterSql, new { JobId = jobId, Name = "Duplicate", Value = "Value" });
+        connection.Execute(createParameterSql, new { JobId = jobId, Name = "Nullable", Value = (string)null });
+        connection.Execute(createStateSql, new { JobId = jobId, Name = "State" });
+
+        JobDetailsDto details = GetMonitoringApi().JobDetails(jobId.ToString(CultureInfo.InvariantCulture));
+
+        Assert.NotNull(details);
+        Assert.NotNull(details.Job);
+        Assert.Null(details.ExpireAt);
+        Assert.Equal(2, details.Properties.Count);
+        Assert.Equal("Value", details.Properties["Duplicate"]);
+        Assert.Null(details.Properties["Nullable"]);
+        StateHistoryDto state = Assert.Single(details.History);
+        Assert.Equal("State", state.StateName);
+        Assert.Null(state.Reason);
+        Assert.NotNull(state.Data);
+        Assert.Empty(state.Data);
+      });
+    }
+
+    [Fact]
+    [CleanDatabase]
+    public void GetStatistics_ReturnsZeroCounterSums_WhenCountersAreEmpty()
+    {
+      UseConnection(_ => {
+        StatisticsDto stats = GetMonitoringApi().GetStatistics();
+
+        Assert.Equal(0, stats.Succeeded);
+        Assert.Equal(0, stats.Deleted);
+      });
+    }
+
+    [Fact]
+    [CleanDatabase]
+    public void GetStatistics_SumsCounterAndAggregatedCounterValues()
+    {
+      string schemaName = ConnectionUtils.GetSchemaName();
+      UseConnection(connection => {
+        connection.Execute($@"INSERT INTO ""{schemaName}"".""counter"" (""key"", ""value"")
+          VALUES ('stats:succeeded', 2), ('stats:succeeded', 3), ('stats:deleted', 11)");
+        connection.Execute($@"INSERT INTO ""{schemaName}"".""aggregatedcounter"" (""key"", ""value"")
+          VALUES ('stats:succeeded', 12), ('stats:deleted', 13)");
+
+        StatisticsDto stats = GetMonitoringApi().GetStatistics();
+
+        Assert.Equal(17, stats.Succeeded);
+        Assert.Equal(24, stats.Deleted);
+      });
+    }
+
+    private IMonitoringApi GetMonitoringApi()
+    {
+      PostgreSqlStorage storage = _fixture.SafeInit();
+      PostgreSqlStorageOptions options = new() { SchemaName = ConnectionUtils.GetSchemaName() };
+      storage.QueueProviders = new PersistentJobQueueProviderCollection(new PostgreSqlJobQueueProvider(storage, options));
+      return storage.GetMonitoringApi();
+    }
+
     private void UseConnection(Action<NpgsqlConnection> action)
     {
       PostgreSqlStorage storage = _fixture.SafeInit();

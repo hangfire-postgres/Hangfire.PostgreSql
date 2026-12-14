@@ -227,25 +227,26 @@ namespace Hangfire.PostgreSql
     public JobDetailsDto JobDetails(string jobId)
     {
       return UseConnection(connection => {
+        long parsedJobId = Convert.ToInt64(jobId, CultureInfo.InvariantCulture);
         using NpgsqlBatch batch = new((NpgsqlConnection)connection);
         NpgsqlBatchCommand jobCommand = new($@"
           SELECT ""id"", ""invocationdata"", ""arguments"", ""createdat"", ""expireat""
           FROM ""{_storage.Options.SchemaName}"".""job""
           WHERE ""id"" = $1");
-        jobCommand.Parameters.Add(new NpgsqlParameter { Value = Convert.ToInt64(jobId, CultureInfo.InvariantCulture) });
+        jobCommand.Parameters.Add(new NpgsqlParameter { Value = parsedJobId });
         batch.BatchCommands.Add(jobCommand);
         batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
-          SELECT ""jobid"", ""name"", ""value""
+          SELECT ""name"", ""value""
           FROM ""{_storage.Options.SchemaName}"".""jobparameter""
           WHERE ""jobid"" = $1") {
-          Parameters = { new NpgsqlParameter { Value = Convert.ToInt64(jobId, CultureInfo.InvariantCulture) } },
+          Parameters = { new NpgsqlParameter { Value = parsedJobId } },
         });
         batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
-          SELECT ""jobid"", ""name"", ""reason"", ""createdat"", ""data""
+          SELECT ""name"", ""reason"", ""createdat"", ""data""
           FROM ""{_storage.Options.SchemaName}"".""state""
           WHERE ""jobid"" = $1
           ORDER BY ""id"" DESC") {
-          Parameters = { new NpgsqlParameter { Value = Convert.ToInt64(jobId, CultureInfo.InvariantCulture) } },
+          Parameters = { new NpgsqlParameter { Value = parsedJobId } },
         });
 
         using NpgsqlDataReader reader = batch.ExecuteReader();
@@ -267,19 +268,20 @@ namespace Hangfire.PostgreSql
         Dictionary<string, string> parameters = new();
         while (reader.Read())
         {
-          parameters.Add(reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2));
+          parameters[reader.GetString(0)] = reader.IsDBNull(1) ? null : reader.GetString(1);
         }
 
         reader.NextResult();
         List<StateHistoryDto> history = new();
         while (reader.Read())
         {
-          string data = reader.IsDBNull(4) ? null : reader.GetString(4);
+          string data = reader.IsDBNull(3) ? null : reader.GetString(3);
           history.Add(new StateHistoryDto {
-            StateName = reader.GetString(1),
-            CreatedAt = reader.GetDateTime(3),
-            Reason = reader.IsDBNull(2) ? null : reader.GetString(2),
-            Data = new SafeDictionary<string, string>(SerializationHelper.Deserialize<Dictionary<string, string>>(data),
+            StateName = reader.GetString(0),
+            CreatedAt = reader.GetDateTime(2),
+            Reason = reader.IsDBNull(1) ? null : reader.GetString(1),
+            Data = new SafeDictionary<string, string>(SerializationHelper.Deserialize<Dictionary<string, string>>(data)
+              ?? new Dictionary<string, string>(),
               StringComparer.OrdinalIgnoreCase),
           });
         }
@@ -317,7 +319,7 @@ namespace Hangfire.PostgreSql
           SELECT COUNT(*)
           FROM ""{_storage.Options.SchemaName}"".""server"""));
         batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
-          SELECT SUM(""value"") FROM
+          SELECT COALESCE(SUM(""value""), 0)::bigint FROM
             (SELECT SUM(""value"") AS value
             FROM ""{_storage.Options.SchemaName}"".""counter"" 
             WHERE ""key"" = 'stats:succeeded'
@@ -326,7 +328,7 @@ namespace Hangfire.PostgreSql
             FROM ""{_storage.Options.SchemaName}"".""aggregatedcounter"" 
             WHERE ""key"" = 'stats:succeeded') c"));
         batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
-          SELECT SUM(""value"") FROM
+          SELECT COALESCE(SUM(""value""), 0)::bigint FROM
             (SELECT SUM(""value"") AS value
             FROM ""{_storage.Options.SchemaName}"".""counter"" 
             WHERE ""key"" = 'stats:deleted'
@@ -364,11 +366,11 @@ namespace Hangfire.PostgreSql
 
           reader.NextResult();
           reader.Read();
-          stats.Succeeded = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+          stats.Succeeded = reader.GetInt64(0);
 
           reader.NextResult();
           reader.Read();
-          stats.Deleted = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+          stats.Deleted = reader.GetInt64(0);
 
           reader.NextResult();
           reader.Read();
