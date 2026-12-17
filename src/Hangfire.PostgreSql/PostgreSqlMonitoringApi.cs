@@ -30,6 +30,7 @@ using Hangfire.PostgreSql.Entities;
 using Hangfire.States;
 using Hangfire.Storage;
 using Hangfire.Storage.Monitoring;
+using Npgsql;
 
 namespace Hangfire.PostgreSql
 {
@@ -226,39 +227,64 @@ namespace Hangfire.PostgreSql
     public JobDetailsDto JobDetails(string jobId)
     {
       return UseConnection(connection => {
-        string sql = $@"
-          SELECT ""id"" ""Id"", ""invocationdata"" ""InvocationData"", ""arguments"" ""Arguments"", ""createdat"" ""CreatedAt"", ""expireat"" ""ExpireAt"" 
-          FROM ""{_storage.Options.SchemaName}"".""job"" 
-          WHERE ""id"" = @Id;
+        long parsedJobId = Convert.ToInt64(jobId, CultureInfo.InvariantCulture);
+        using NpgsqlBatch batch = new((NpgsqlConnection)connection);
+        NpgsqlBatchCommand jobCommand = new($@"
+          SELECT ""id"", ""invocationdata"", ""arguments"", ""createdat"", ""expireat""
+          FROM ""{_storage.Options.SchemaName}"".""job""
+          WHERE ""id"" = $1");
+        jobCommand.Parameters.Add(new NpgsqlParameter { Value = parsedJobId });
+        batch.BatchCommands.Add(jobCommand);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT ""name"", ""value""
+          FROM ""{_storage.Options.SchemaName}"".""jobparameter""
+          WHERE ""jobid"" = $1") {
+          Parameters = { new NpgsqlParameter { Value = parsedJobId } },
+        });
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT ""name"", ""reason"", ""createdat"", ""data""
+          FROM ""{_storage.Options.SchemaName}"".""state""
+          WHERE ""jobid"" = $1
+          ORDER BY ""id"" DESC") {
+          Parameters = { new NpgsqlParameter { Value = parsedJobId } },
+        });
 
-          SELECT ""jobid"" ""JobId"", ""name"" ""Name"", ""value"" ""Value"" 
-          FROM ""{_storage.Options.SchemaName}"".""jobparameter"" 
-          WHERE ""jobid"" = @Id;
-
-          SELECT ""jobid"" ""JobId"", ""name"" ""Name"", ""reason"" ""Reason"", ""createdat"" ""CreatedAt"", ""data"" ""Data"" 
-          FROM ""{_storage.Options.SchemaName}"".""state"" 
-          WHERE ""jobid"" = @Id 
-          ORDER BY ""id"" DESC;
-        ";
-        using SqlMapper.GridReader multi = connection.QueryMultiple(sql, new { Id = Convert.ToInt64(jobId, CultureInfo.InvariantCulture) });
-        SqlJob job = multi.Read<SqlJob>().SingleOrDefault();
+        using NpgsqlDataReader reader = batch.ExecuteReader();
+        SqlJob job = reader.Read()
+          ? new SqlJob {
+            Id = reader.GetInt64(0),
+            InvocationData = reader.GetString(1),
+            Arguments = reader.GetString(2),
+            CreatedAt = reader.GetDateTime(3),
+            ExpireAt = reader.IsDBNull(4) ? null : reader.GetDateTime(4),
+          }
+          : null;
         if (job == null)
         {
           return null;
         }
 
-        Dictionary<string, string> parameters = multi.Read<JobParameter>().ToDictionary(x => x.Name, x => x.Value);
-        List<StateHistoryDto> history =
-          multi.Read<SqlState>()
-            .ToList()
-            .Select(x => new StateHistoryDto {
-              StateName = x.Name,
-              CreatedAt = x.CreatedAt,
-              Reason = x.Reason,
-              Data = new SafeDictionary<string, string>(SerializationHelper.Deserialize<Dictionary<string, string>>(x.Data),
-                StringComparer.OrdinalIgnoreCase),
-            })
-            .ToList();
+        reader.NextResult();
+        Dictionary<string, string> parameters = new();
+        while (reader.Read())
+        {
+          parameters[reader.GetString(0)] = reader.IsDBNull(1) ? null : reader.GetString(1);
+        }
+
+        reader.NextResult();
+        List<StateHistoryDto> history = new();
+        while (reader.Read())
+        {
+          string data = reader.IsDBNull(3) ? null : reader.GetString(3);
+          history.Add(new StateHistoryDto {
+            StateName = reader.GetString(0),
+            CreatedAt = reader.GetDateTime(2),
+            Reason = reader.IsDBNull(1) ? null : reader.GetString(1),
+            Data = new SafeDictionary<string, string>(SerializationHelper.Deserialize<Dictionary<string, string>>(data)
+              ?? new Dictionary<string, string>(),
+              StringComparer.OrdinalIgnoreCase),
+          });
+        }
 
         return new JobDetailsDto {
           CreatedAt = job.CreatedAt,
@@ -283,43 +309,46 @@ namespace Hangfire.PostgreSql
     public StatisticsDto GetStatistics()
     {
       return UseConnection(connection => {
-        string sql = $@"
-          SELECT ""statename"" ""State"", COUNT(""id"") ""Count"" 
+        using NpgsqlBatch batch = new((NpgsqlConnection)connection);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT ""statename"", COUNT(""id"")
           FROM ""{_storage.Options.SchemaName}"".""job""
           WHERE ""statename"" IS NOT NULL
-          GROUP BY ""statename"";
-
-          SELECT COUNT(*) 
-          FROM ""{_storage.Options.SchemaName}"".""server"";
-
-          SELECT SUM(""value"") FROM
+          GROUP BY ""statename"""));
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT COUNT(*)
+          FROM ""{_storage.Options.SchemaName}"".""server"""));
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT COALESCE(SUM(""value""), 0)::bigint FROM
             (SELECT SUM(""value"") AS value
             FROM ""{_storage.Options.SchemaName}"".""counter"" 
             WHERE ""key"" = 'stats:succeeded'
             UNION ALL
             SELECT SUM(""value"") AS value
             FROM ""{_storage.Options.SchemaName}"".""aggregatedcounter"" 
-            WHERE ""key"" = 'stats:succeeded') c;
-
-          SELECT SUM(""value"") FROM
+            WHERE ""key"" = 'stats:succeeded') c"));
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT COALESCE(SUM(""value""), 0)::bigint FROM
             (SELECT SUM(""value"") AS value
             FROM ""{_storage.Options.SchemaName}"".""counter"" 
             WHERE ""key"" = 'stats:deleted'
             UNION ALL
             SELECT SUM(""value"") AS value
             FROM ""{_storage.Options.SchemaName}"".""aggregatedcounter"" 
-            WHERE ""key"" = 'stats:deleted') c;
-
-          SELECT COUNT(*) 
-          FROM ""{_storage.Options.SchemaName}"".""set"" 
-          WHERE ""key"" = 'recurring-jobs';
-        ";
+            WHERE ""key"" = 'stats:deleted') c"));
+        batch.BatchCommands.Add(new NpgsqlBatchCommand($@"
+          SELECT COUNT(*)
+          FROM ""{_storage.Options.SchemaName}"".""set""
+          WHERE ""key"" = 'recurring-jobs'"));
 
         StatisticsDto stats = new();
-        using (SqlMapper.GridReader multi = connection.QueryMultiple(sql))
+        using (NpgsqlDataReader reader = batch.ExecuteReader())
         {
-          Dictionary<string, long> countByStates = multi.Read<(string StateName, long Count)>()
-            .ToDictionary(x => x.StateName, x => x.Count);
+          Dictionary<string, long> countByStates = new();
+          while (reader.Read())
+          {
+            countByStates.Add(reader.GetString(0), reader.GetInt64(1));
+          }
 
           long GetCountIfExists(string name)
           {
@@ -331,12 +360,21 @@ namespace Hangfire.PostgreSql
           stats.Processing = GetCountIfExists(ProcessingState.StateName);
           stats.Scheduled = GetCountIfExists(ScheduledState.StateName);
 
-          stats.Servers = multi.ReadSingle<long>();
+          reader.NextResult();
+          reader.Read();
+          stats.Servers = reader.GetInt64(0);
 
-          stats.Succeeded = multi.ReadSingleOrDefault<long?>() ?? 0;
-          stats.Deleted = multi.ReadSingleOrDefault<long?>() ?? 0;
+          reader.NextResult();
+          reader.Read();
+          stats.Succeeded = reader.GetInt64(0);
 
-          stats.Recurring = multi.ReadSingle<long>();
+          reader.NextResult();
+          reader.Read();
+          stats.Deleted = reader.GetInt64(0);
+
+          reader.NextResult();
+          reader.Read();
+          stats.Recurring = reader.GetInt64(0);
         }
 
         stats.Queues = _queueProviders
