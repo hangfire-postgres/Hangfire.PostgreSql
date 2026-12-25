@@ -12,7 +12,7 @@ namespace Hangfire.PostgreSql.Tests
 {
   public class PostgreSqlInstallerFacts
   {
-    private const int ExpectedSchemaVersion = 23;
+    private const int ExpectedSchemaVersion = 24;
 
     [Fact]
     public void InstallingSchemaConcurrentlyShouldNotThrowAnException()
@@ -163,6 +163,17 @@ namespace Hangfire.PostgreSql.Tests
           DropSchema(connection, freshSchemaName);
           DropSchema(connection, replayedSchemaName);
         }
+      });
+    }
+
+    [Fact]
+    public void InstallingSchemaShouldCreateIndexOnSetKeyAndId()
+    {
+      UseSchema((connection, schemaName) => {
+        PostgreSqlObjectsInstaller.Install(connection, schemaName);
+
+        Assert.Contains("set.ix_hangfire_set_key_id CREATE INDEX ix_hangfire_set_key_id ON set USING btree (key, id)",
+          GetIndexes(connection, schemaName));
       });
     }
 
